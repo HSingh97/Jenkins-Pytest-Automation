@@ -5,6 +5,107 @@ def archiveArtifacts(pattern) {
     step([$class: 'ArtifactArchiver', artifacts: pattern, fingerprint: true, onlyIfSuccessful: false])
 }
 
+// Sends a plain-text Telegram message and uploads the HTML report to @Senao_bot.
+def notifyTelegram(String reportFile, String publishedReportPath) {
+    def totalTests = 0
+    def passCount = 0
+    def failCount = 0
+    def successPercentageStr = "N/A"
+
+    try {
+        if (fileExists('iteration_results.json')) {
+            def jsonReport = readJSON file: 'iteration_results.json'
+            if (jsonReport?.iterations) {
+                totalTests = jsonReport.iterations.size()
+                passCount = jsonReport.iterations.count { it.status == 'PASS' }
+                failCount = totalTests - passCount
+                double pct = (totalTests > 0) ? (passCount / (double) totalTests) * 100 : 0.0d
+                successPercentageStr = String.format("%.1f", pct) + "%"
+            }
+        }
+    } catch (Exception e) {
+        echo "Telegram: could not read test summary: ${e.message}"
+    }
+
+    def result = currentBuild.currentResult ?: "FINISHED"
+    def startedBy = "Unknown"
+    try {
+        def userCause = currentBuild.getBuildCauses().find { it._class == 'hudson.model.Cause$UserIdCause' }
+        if (userCause?.userName) {
+            startedBy = userCause.userName
+        }
+    } catch (Exception ignored) {
+        echo "Telegram: could not read build user"
+    }
+
+    def artifactUrl = "${env.BUILD_URL}artifact/${reportFile}"
+    def publishedUrl = "${env.BUILD_URL}${publishedReportPath}"
+    def headline = (result == "SUCCESS") ? "Build, tests, and report are all done." : "Build and tests finished with status ${result}."
+
+    def message = """${headline}
+
+Job: ${env.JOB_NAME} #${env.BUILD_NUMBER}
+Status: ${result}
+Started by: ${startedBy}
+Tests: ${passCount} passed, ${failCount} failed, ${totalTests} total
+Success rate: ${successPercentageStr}
+
+Download the report (file attached):
+${artifactUrl}
+
+Open report: ${publishedUrl}
+Build: ${env.BUILD_URL}
+Console: ${env.BUILD_URL}console"""
+
+    try {
+        writeFile file: 'telegram_message.txt', text: message
+        writeFile file: '.telegram_bot_token', text: '8865965254:AAEreSgAhA_0E2uC8kT3fe8mGpkU6KaIW3I'
+        withEnv(["REPORT_FILE=${reportFile}", "TG_CHAT=8447010090"]) {
+            sh '''
+                set +x
+                TOKEN=$(tr -d "\\n" < .telegram_bot_token)
+                echo "Sending Telegram notification to chat ${TG_CHAT}..."
+                curl -sS --connect-timeout 15 --max-time 60 \
+                    -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+                    --data-urlencode "chat_id=${TG_CHAT}" \
+                    --data-urlencode "disable_web_page_preview=true" \
+                    --data-urlencode "text@telegram_message.txt" \
+                    -o telegram_send_message.json 2>/dev/null || echo "Telegram text send failed"
+                if [ -f "$REPORT_FILE" ]; then
+                    curl -sS --connect-timeout 15 --max-time 120 \
+                        -X POST "https://api.telegram.org/bot${TOKEN}/sendDocument" \
+                        -F "chat_id=${TG_CHAT}" \
+                        -F "document=@${REPORT_FILE}" \
+                        -F "caption=Build and tests are done. Download the report." \
+                        -o telegram_send_document.json 2>/dev/null || echo "Telegram report upload failed"
+                else
+                    echo "Report file $REPORT_FILE not found; skipped Telegram file upload"
+                fi
+            '''
+        }
+        if (fileExists('telegram_send_message.json')) {
+            def resp = readFile('telegram_send_message.json')
+            if (resp.contains('"ok":true')) {
+                echo "Telegram message sent"
+            } else {
+                echo "Telegram message was not accepted: ${resp.take(300)}"
+            }
+        }
+        if (fileExists('telegram_send_document.json')) {
+            def resp = readFile('telegram_send_document.json')
+            if (resp.contains('"ok":true')) {
+                echo "Telegram report uploaded"
+            } else {
+                echo "Telegram report upload was not accepted: ${resp.take(300)}"
+            }
+        }
+    } catch (Exception e) {
+        echo "Telegram notification skipped: ${e.message}"
+    } finally {
+        sh 'rm -f .telegram_bot_token telegram_message.txt telegram_send_message.json telegram_send_document.json || true'
+    }
+}
+
 pipeline {
     agent { node { label "${TARGET_STAND}" } }
 
@@ -448,6 +549,8 @@ pipeline {
                 reportName: 'Test Report'
             ])
 
+            archiveArtifacts artifacts: 'report.html,iteration_results.json', allowEmptyArchive: true, fingerprint: true
+
             echo "Cleaning up test log files..."
             sh 'rm -f test-*.log || true'
 
@@ -499,6 +602,8 @@ pipeline {
                     mimeType: 'text/html',
                     attachmentsPattern: 'report.html,iteration_results.json'
                 )
+
+                notifyTelegram('report.html', 'Test_20Report/')
             }
         }
         success {
