@@ -40,7 +40,14 @@ def notifyTelegram(String reportFile, String publishedReportPath) {
 
     def artifactUrl = "${env.BUILD_URL}artifact/${reportFile}"
     def publishedUrl = "${env.BUILD_URL}${publishedReportPath}"
-    def headline = (result == "SUCCESS") ? "Build, tests, and report are all done." : "Build and tests finished with status ${result}."
+    def headline
+    if (result != "SUCCESS") {
+        headline = "Build failed (${result})."
+    } else if (failCount > 0) {
+        headline = "Build finished. Tests failed."
+    } else {
+        headline = "Build, tests, and report are all done."
+    }
 
     def message = """${headline}
 
@@ -159,11 +166,13 @@ pipeline {
                     for (int i = 1; i <= rebootCount.toInteger(); i++) {
                         echo "Running reboot test iteration ${i}"
                         try {
-                            // FIX: Pipe pytest output to test-{i}.log so "See Logs" works in report
-                            sh """
+                            // Pipe pytest output to test-{i}.log so "See Logs" works in the report.
+                            // bash + pipefail: Jenkins sh is dash, which rejects PIPESTATUS.
+                            sh """#!/bin/bash
+                                set -o pipefail
                                 pytest -v -s testCases/test_SSHReboot.py::test_reboot \
                                 --local-ip '${localIP}' --remote-ip '${remoteIPsJoined}' \
-                                --iter ${i} 2>&1 | tee test-${i}.log; exit \${PIPESTATUS[0]}
+                                --iter ${i} 2>&1 | tee test-${i}.log
                             """
                         } catch (Exception e) {
                             echo "Reboot test iteration ${i} failed: ${e.message}"
@@ -549,7 +558,13 @@ pipeline {
                 reportName: 'Test Report'
             ])
 
-            archiveArtifacts artifacts: 'report.html,iteration_results.json', allowEmptyArchive: true, fingerprint: true
+            script {
+                try {
+                    archiveArtifacts('report.html,iteration_results.json')
+                } catch (Exception e) {
+                    echo "Could not archive report: ${e.message}"
+                }
+            }
 
             echo "Cleaning up test log files..."
             sh 'rm -f test-*.log || true'
@@ -581,6 +596,7 @@ pipeline {
                 def userEmail = userEmails.get(buildUserId, "puneet.sharma@senao.com")
                 echo "Sending email to: ${userEmail}"
 
+                try {
                 emailext(
                     subject: "Jenkins Build: ${currentBuild.fullDisplayName} - ${currentBuild.currentResult}",
                     body: """
@@ -602,6 +618,9 @@ pipeline {
                     mimeType: 'text/html',
                     attachmentsPattern: 'report.html,iteration_results.json'
                 )
+                } catch (Exception e) {
+                    echo "Email failed: ${e.message}"
+                }
 
                 notifyTelegram('report.html', 'Test_20Report/')
             }
